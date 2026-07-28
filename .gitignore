@@ -1,0 +1,24 @@
+# Build output
+/focal-log
+/dist/
+
+# Runtime state: the database is per-machine and can get large
+*.db
+*.db-wal
+*.db-shm
+
+# Local config, since paths are machine specific
+/focal-log.yaml
+
+# Editors
+.idea/
+.vscode/
+*.swp
+
+# Tooling caches
+.tokensave/
+.claude/settings.local.json
+.claude/.headroom_wrap_marker.json
+
+# macOS
+.DS_Store

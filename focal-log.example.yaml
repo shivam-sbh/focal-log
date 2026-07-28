@@ -1,0 +1,11 @@
+# Log files to tail. Point each service's logger at a file and list it here.
+#
+# Docker containers need no configuration: every running container is
+# discovered automatically, and containers started later are picked up as
+# they start. Pass -no-docker to turn that off.
+services:
+  - name: api
+    path: /Users/you/code/api/logs/dev.log
+
+  - name: worker
+    path: /Users/you/code/worker/logs/dev.log

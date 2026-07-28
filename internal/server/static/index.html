@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>focal-log</title>
+<style>
+  :root {
+    --bg:     #0a0c10;
+    --panel:  #10141c;
+    --line:   #1d2430;
+    --text:   #c9d1d9;
+    --dim:    #6b7684;
+    --accent: #7ee787;
+    --wild:   #d2a8ff;
+    --err:    #ff7b72;
+    --warn:   #e3b341;
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 13px/1.5 ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  }
+
+  header {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    background: var(--bg);
+    border-bottom: 1px solid var(--line);
+    padding: 14px 20px 10px;
+  }
+
+  .title {
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+  }
+
+  .title b {
+    color: var(--accent);
+    letter-spacing: 2px;
+    font-weight: 600;
+  }
+
+  .title .sub { color: var(--dim); }
+  .title .spacer { flex: 1; }
+
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 10px;
+    flex-wrap: wrap;
+  }
+
+  input[type=text] {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    color: var(--text);
+    font: inherit;
+    padding: 4px 8px;
+    border-radius: 4px;
+    width: 220px;
+  }
+
+  input[type=text]:focus { outline: 1px solid var(--accent); }
+
+  button {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    color: var(--dim);
+    font: inherit;
+    padding: 3px 9px;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+
+  button:hover { color: var(--text); border-color: var(--dim); }
+  button.on { color: var(--accent); border-color: var(--accent); }
+
+  main { padding: 8px 20px 60px; }
+
+  .row {
+    display: grid;
+    grid-template-columns: 62px 140px 1fr auto auto;
+    gap: 12px;
+    align-items: baseline;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--line);
+    cursor: pointer;
+  }
+
+  .row:hover { background: var(--panel); }
+  .row .count { color: var(--accent); text-align: right; }
+  .row.err .count { color: var(--err); }
+  .row.warn .count { color: var(--warn); }
+
+  .row .source {
+    color: var(--dim);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .row .template {
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .row.err .template { color: var(--err); }
+  .row.warn .template { color: var(--warn); }
+  .row .when { color: var(--dim); white-space: nowrap; }
+
+  .row .copy {
+    visibility: hidden;
+    padding: 0 6px;
+    font-size: 11px;
+  }
+
+  .row:hover .copy { visibility: visible; }
+
+  .wild { color: var(--wild); }
+
+  pre.samples {
+    margin: 0;
+    padding: 10px 14px 14px 82px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--line);
+    color: var(--dim);
+    white-space: pre-wrap;
+    word-break: break-word;
+    user-select: text;
+  }
+
+  .empty { color: var(--dim); padding: 40px 8px; }
+  .dropped { color: var(--warn); }
+
+  #toast {
+    position: fixed;
+    bottom: 20px;
+    left: 50%;
+    transform: translateX(-50%);
+    background: var(--accent);
+    color: var(--bg);
+    padding: 5px 14px;
+    border-radius: 4px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity .15s;
+  }
+
+  #toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="title">
+    <b>focal-log</b>
+    <span class="sub" id="summary">connecting…</span>
+    <span class="spacer"></span>
+    <button id="live" class="on">● live</button>
+    <button id="copyAll">copy all</button>
+  </div>
+  <div class="controls">
+    <input type="text" id="filter" placeholder="filter templates…" autocomplete="off">
+    <span id="sources"></span>
+  </div>
+</header>
+
+<main id="list"></main>
+<div id="toast"></div>
+
+<script>
+const state = {
+  clusters: [],
+  dropped: {},
+  filter: '',
+  source: '',
+  live: true,
+  open: new Set(),
+  samples: new Map(),
+};
+
+const key = c => c.source + '#' + c.clusterId;
+
+// Severity is read off the template text: focal-log never parsed levels, and
+// guessing here beats making every service configure one.
+function severity(template) {
+  if (/\b(ERROR|FATAL|PANIC|EXCEPTION|Traceback)\b/i.test(template)) return 'err';
+  if (/\b(WARN|WARNING)\b/i.test(template)) return 'warn';
+  return '';
+}
+
+function ago(ms) {
+  const s = Math.max(0, (Date.now() - ms) / 1000);
+  if (s < 60) return Math.floor(s) + 's ago';
+  if (s < 3600) return Math.floor(s / 60) + 'm ago';
+  if (s < 86400) return Math.floor(s / 3600) + 'h ago';
+  return Math.floor(s / 86400) + 'd ago';
+}
+
+const escape = s => s.replace(/[&<>]/g, ch => ({'&': '&amp;', '<': '&lt;', '>': '&gt;'}[ch]));
+const highlight = s => escape(s).replace(/&lt;\*&gt;/g, '<span class="wild">&lt;*&gt;</span>');
+
+function visible() {
+  const needle = state.filter.toLowerCase();
+  return state.clusters.filter(c =>
+    (!state.source || c.source === state.source) &&
+    (!needle || c.template.toLowerCase().includes(needle)));
+}
+
+function render() {
+  const rows = visible();
+  const total = state.clusters.reduce((n, c) => n + c.count, 0);
+  const dropped = Object.values(state.dropped).reduce((n, d) => n + d, 0);
+  document.getElementById('summary').innerHTML =
+    `${rows.length} clusters · ${total.toLocaleString()} records` +
+    (dropped ? ` · <span class="dropped">${dropped.toLocaleString()} dropped</span>` : ' · 0 dropped');
+
+  const names = [...new Set(state.clusters.map(c => c.source))].sort();
+  document.getElementById('sources').innerHTML =
+    [['', 'all'], ...names.map(n => [n, n])]
+      .map(([value, label]) =>
+        `<button data-source="${escape(value)}" class="${state.source === value ? 'on' : ''}">${escape(label)}</button>`)
+      .join(' ');
+
+  const list = document.getElementById('list');
+  if (!rows.length) {
+    list.innerHTML = '<div class="empty">no clusters yet — waiting for logs</div>';
+    return;
+  }
+
+  list.innerHTML = rows.map(c => {
+    const id = key(c);
+    const samples = state.samples.get(id);
+    const body = state.open.has(id)
+      ? `<pre class="samples">${samples ? escape(samples.map(r => r.body).join('\n')) : 'loading…'}</pre>`
+      : '';
+    return `
+      <div class="row ${severity(c.template)}" data-key="${escape(id)}">
+        <span class="count">×${c.count}</span>
+        <span class="source">${escape(c.source)}</span>
+        <span class="template">${highlight(c.template)}</span>
+        <span class="when">${ago(c.last)}</span>
+        <button class="copy" data-copy="${escape(id)}">copy</button>
+      </div>${body}`;
+  }).join('');
+}
+
+async function refresh() {
+  try {
+    const res = await fetch('/api/clusters');
+    const data = await res.json();
+    state.clusters = data.clusters || [];
+    state.dropped = data.dropped || {};
+    // Keep expanded rows current rather than frozen at expansion time.
+    await Promise.all([...state.open].map(loadSamples));
+    render();
+  } catch (err) {
+    document.getElementById('summary').textContent = 'daemon unreachable';
+  }
+}
+
+async function loadSamples(id) {
+  const [source, clusterId] = id.split('#');
+  const url = `/api/records?source=${encodeURIComponent(source)}&cluster=${clusterId}&limit=20`;
+  const data = await (await fetch(url)).json();
+  // Oldest first reads like a log, even though the API returns newest first.
+  state.samples.set(id, (data.records || []).reverse());
+}
+
+function clusterText(c) {
+  const lines = [
+    `[focal-log] ${c.source} cluster ${c.clusterId} - ${c.count} events`,
+    `template: ${c.template}`,
+    `window:   ${new Date(c.first).toISOString()} .. ${new Date(c.last).toISOString()}`,
+  ];
+  const samples = state.samples.get(key(c));
+  if (samples && samples.length) {
+    lines.push('', 'samples:');
+    for (const r of samples) {
+      lines.push(...r.body.split('\n').map(l => '  ' + l));
+    }
+  }
+  return lines.join('\n');
+}
+
+function allText() {
+  const rows = visible();
+  const dropped = Object.values(state.dropped).reduce((n, d) => n + d, 0);
+  const width = Math.max(0, ...rows.map(c => c.source.length));
+  return [
+    `[focal-log] ${rows.length} clusters, ${dropped} records dropped`,
+    new Date().toISOString(),
+    '',
+    ...rows.map(c => `x${String(c.count).padEnd(6)} ${c.source.padEnd(width)}  ${c.template}`),
+  ].join('\n');
+}
+
+async function copy(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    // Clipboard API needs a secure context; fall back so the feature still
+    // works when the dashboard is reached over plain http from another host.
+    const area = document.createElement('textarea');
+    area.value = text;
+    document.body.appendChild(area);
+    area.select();
+    document.execCommand('copy');
+    area.remove();
+  }
+  const toast = document.getElementById('toast');
+  toast.textContent = `copied ${text.split('\n').length} lines`;
+  toast.classList.add('show');
+  setTimeout(() => toast.classList.remove('show'), 900);
+}
+
+document.getElementById('list').addEventListener('click', async e => {
+  const copyButton = e.target.closest('[data-copy]');
+  if (copyButton) {
+    e.stopPropagation();
+    const id = copyButton.dataset.copy;
+    if (!state.samples.has(id)) await loadSamples(id);
+    copy(clusterText(state.clusters.find(c => key(c) === id)));
+    return;
+  }
+
+  const row = e.target.closest('.row');
+  if (!row) return;
+  const id = row.dataset.key;
+  if (state.open.has(id)) {
+    state.open.delete(id);
+  } else {
+    state.open.add(id);
+    render();
+    await loadSamples(id);
+  }
+  render();
+});
+
+document.getElementById('sources').addEventListener('click', e => {
+  const button = e.target.closest('[data-source]');
+  if (!button) return;
+  state.source = button.dataset.source;
+  render();
+});
+
+document.getElementById('filter').addEventListener('input', e => {
+  state.filter = e.target.value;
+  render();
+});
+
+document.getElementById('live').addEventListener('click', e => {
+  state.live = !state.live;
+  e.target.classList.toggle('on', state.live);
+  e.target.textContent = state.live ? '● live' : '‖ paused';
+});
+
+document.getElementById('copyAll').addEventListener('click', () => copy(allText()));
+
+refresh();
+setInterval(() => {
+  // Pausing freezes the view so a template can be read without it moving.
+  if (state.live) refresh();
+}, 2000);
+</script>
+</body>
+</html>
