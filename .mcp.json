@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "focal-log": {
+      "command": "uv",
+      "args": ["run", "--directory", "mcp", "--no-editable", "focal-log-mcp"]
+    }
+  }
+}

@@ -1,0 +1,23 @@
+[project]
+name = "focal-log-mcp"
+version = "0.1.0"
+description = "MCP server exposing focal-log's clustered logs to coding agents"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "mcp>=2.0.0",
+    "httpx>=0.27",
+]
+
+[project.scripts]
+focal-log-mcp = "focal_log_mcp.server:main"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["focal_log_mcp"]
