@@ -116,6 +116,43 @@ samples:
 
 `copy all` in the header does the same for the whole filtered list.
 
+## Use it from a coding agent
+
+`mcp/` is an MCP server that hands the same information to an agent directly, so
+you stop copying blocks out of the browser. It asks the running daemon over
+HTTP; it never touches the database.
+
+| Tool | What it answers |
+| --- | --- |
+| `sources` | Which services are being collected |
+| `list_clusters` | What happened, one line per distinct event |
+| `get_records` | The raw lines behind one cluster |
+| `search` | Which lines mention this id or value |
+
+The repository ships a `.mcp.json`, so opening this repo in Claude Code offers
+the server once the daemon is running. Anything else can launch it with:
+
+```sh
+uv run --directory mcp --no-editable focal-log-mcp
+```
+
+Then ask "any errors in the api service in the last 10 minutes?" and it will
+call `list_clusters(source="api", since="10m", errors_only=True)`.
+
+`errors_only` is a text match on error/fatal/panic/exception/traceback, because
+focal-log never parses a severity field. See [mcp/README.md](mcp/README.md).
+
+## API
+
+The dashboard and the MCP server share one read-only JSON API:
+
+| Endpoint | Parameters |
+| --- | --- |
+| `/api/sources` | — |
+| `/api/clusters` | `source`, `since` (epoch ms), `contains`, `level=error`, `min_count`, `limit` |
+| `/api/records` | `source`, `cluster` (both required), `limit` |
+| `/api/search` | `q` (required), `since`, `limit` |
+
 ## How it works
 
 Each source gets its own independent pipeline:
@@ -187,6 +224,10 @@ Known and deliberate, rather than discovered later:
 - File tailing polls every 200ms and handles truncation, but not inode-swap
   rotation.
 - The dashboard polls every two seconds rather than streaming.
+- Severity is never parsed, so filtering for errors is a substring match on the
+  template. It misses custom wording and can catch a line like `error_count=0`.
+- `/api/search` is an unindexed scan over every stored record, so it slows down
+  as the database grows.
 
 ## Development
 
@@ -208,6 +249,14 @@ internal/drain       log template mining
 internal/pipeline    per-source wiring of the stages
 internal/store       SQLite persistence
 internal/server      JSON API and embedded dashboard
+mcp                  MCP server for coding agents (Python)
+```
+
+The Python side has its own checks:
+
+```sh
+uv sync --directory mcp
+uv run --directory mcp pytest
 ```
 
 ## License

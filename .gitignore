@@ -15,6 +15,12 @@
 .vscode/
 *.swp
 
+# Python (the MCP server); uv.lock is committed so the server is reproducible
+mcp/.venv/
+mcp/dist/
+__pycache__/
+.pytest_cache/
+
 # Tooling caches
 .tokensave/
 .claude/settings.local.json

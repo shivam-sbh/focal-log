@@ -6,10 +6,12 @@ package server
 import (
 	"embed"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"net/http"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/shivam-sbh/focal-log/internal/store"
 )
@@ -20,6 +22,8 @@ var assets embed.FS
 const (
 	defaultRecordLimit = 20
 	maxRecordLimit     = 200
+	defaultSearchLimit = 20
+	maxSearchLimit     = 200
 )
 
 // Stats holds the runtime counters the store doesn't persist. Dropped counts
@@ -56,6 +60,8 @@ func New(db *store.Store, stats *Stats) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/clusters", handleClusters(db, stats))
 	mux.HandleFunc("/api/records", handleRecords(db))
+	mux.HandleFunc("/api/sources", handleSources(db))
+	mux.HandleFunc("/api/search", handleSearch(db))
 
 	ui, err := fs.Sub(assets, "static")
 	if err != nil {
@@ -78,7 +84,32 @@ type clusterJSON struct {
 
 func handleClusters(db *store.Store, stats *Stats) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		clusters, err := db.Clusters()
+		query := r.URL.Query()
+		filter := store.Filter{
+			Source:   query.Get("source"),
+			Contains: query.Get("contains"),
+			Level:    query.Get("level"),
+		}
+		if filter.Level != "" && filter.Level != store.LevelError {
+			fail(w, http.StatusBadRequest, `level must be "`+store.LevelError+`"`)
+			return
+		}
+
+		var err error
+		if filter.Since, err = parseSince(query.Get("since")); err != nil {
+			fail(w, http.StatusBadRequest, "since "+err.Error())
+			return
+		}
+		if filter.MinCount, err = parsePositive(query.Get("min_count")); err != nil {
+			fail(w, http.StatusBadRequest, "min_count "+err.Error())
+			return
+		}
+		if filter.Limit, err = parsePositive(query.Get("limit")); err != nil {
+			fail(w, http.StatusBadRequest, "limit "+err.Error())
+			return
+		}
+
+		clusters, err := db.Clusters(filter)
 		if err != nil {
 			fail(w, http.StatusInternalServerError, err.Error())
 			return
@@ -150,6 +181,116 @@ func handleRecords(db *store.Store) http.HandlerFunc {
 		}
 		writeJSON(w, out)
 	}
+}
+
+type sourceJSON struct {
+	Name     string `json:"name"`
+	Clusters int    `json:"clusters"`
+	Last     int64  `json:"last"`
+}
+
+func handleSources(db *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		sources, err := db.Sources()
+		if err != nil {
+			fail(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+
+		out := struct {
+			Sources []sourceJSON `json:"sources"`
+		}{Sources: make([]sourceJSON, 0, len(sources))}
+		for _, s := range sources {
+			out.Sources = append(out.Sources, sourceJSON{
+				Name:     s.Name,
+				Clusters: s.Clusters,
+				Last:     s.Last.UnixMilli(),
+			})
+		}
+		writeJSON(w, out)
+	}
+}
+
+type matchJSON struct {
+	Source    string `json:"source"`
+	ClusterID int    `json:"clusterId"`
+	Body      string `json:"body"`
+	At        int64  `json:"at"`
+}
+
+func handleSearch(db *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		q := query.Get("q")
+		if q == "" {
+			fail(w, http.StatusBadRequest, "q is required")
+			return
+		}
+
+		since, err := parseSince(query.Get("since"))
+		if err != nil {
+			fail(w, http.StatusBadRequest, "since "+err.Error())
+			return
+		}
+		limit, err := parsePositive(query.Get("limit"))
+		if err != nil {
+			fail(w, http.StatusBadRequest, "limit "+err.Error())
+			return
+		}
+		// Unlike clusters, a search scans every record body, so it is always
+		// bounded whether or not the caller asked for a limit.
+		if limit == 0 {
+			limit = defaultSearchLimit
+		}
+		if limit > maxSearchLimit {
+			limit = maxSearchLimit
+		}
+
+		matches, err := db.Search(q, since, limit)
+		if err != nil {
+			fail(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+
+		out := struct {
+			Matches []matchJSON `json:"matches"`
+		}{Matches: make([]matchJSON, 0, len(matches))}
+		for _, m := range matches {
+			out.Matches = append(out.Matches, matchJSON{
+				Source:    m.Source,
+				ClusterID: m.ClusterID,
+				Body:      m.Body,
+				At:        m.At.UnixMilli(),
+			})
+		}
+		writeJSON(w, out)
+	}
+}
+
+// parsePositive reads an optional positive integer parameter. An empty value
+// yields 0, which every caller reads as "unset".
+func parsePositive(raw string) (int, error) {
+	if raw == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 {
+		return 0, errors.New("must be a positive integer")
+	}
+	return n, nil
+}
+
+// parseSince reads an optional epoch-millisecond lower bound. An empty value
+// yields the zero time, which means no bound.
+func parseSince(raw string) (time.Time, error) {
+	if raw == "" {
+		return time.Time{}, nil
+	}
+	ms, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || ms < 0 {
+		return time.Time{}, errors.New("must be epoch milliseconds")
+	}
+	return time.UnixMilli(ms), nil
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

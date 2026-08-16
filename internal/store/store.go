@@ -5,6 +5,7 @@ package store
 import (
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -132,11 +133,70 @@ func (s *Store) Records(source string, clusterID, limit int) ([]Record, error) {
 	return out, rows.Err()
 }
 
-// Clusters returns every stored cluster, most recently active first.
-func (s *Store) Clusters() ([]Cluster, error) {
-	rows, err := s.db.Query(`
+// LevelError selects clusters whose template looks like a failure. There is no
+// severity column — the level is never parsed at ingest — so this is a text
+// match and will occasionally catch a benign line like "error_count=0".
+const LevelError = "error"
+
+var errorPatterns = []string{"error", "fatal", "panic", "exception", "traceback"}
+
+// Filter narrows a cluster query. The zero value matches every cluster.
+type Filter struct {
+	Source   string
+	Since    time.Time
+	Contains string
+	Level    string
+	MinCount int
+	Limit    int
+}
+
+// Clusters returns the stored clusters matching f, most recently active first.
+func (s *Store) Clusters(f Filter) ([]Cluster, error) {
+	query := `
 		SELECT source, cluster_id, template, count, first_seen, last_seen
-		FROM clusters ORDER BY last_seen DESC`)
+		FROM clusters`
+	var (
+		where []string
+		args  []any
+	)
+	if f.Source != "" {
+		where = append(where, "source = ?")
+		args = append(args, f.Source)
+	}
+	if !f.Since.IsZero() {
+		where = append(where, "last_seen >= ?")
+		args = append(args, f.Since.UnixNano())
+	}
+	if f.Contains != "" {
+		where = append(where, `template LIKE ? ESCAPE '\'`)
+		args = append(args, "%"+escapeLike(f.Contains)+"%")
+	}
+	if f.MinCount > 0 {
+		where = append(where, "count >= ?")
+		args = append(args, f.MinCount)
+	}
+	switch f.Level {
+	case "":
+	case LevelError:
+		matches := make([]string, 0, len(errorPatterns))
+		for _, pattern := range errorPatterns {
+			matches = append(matches, "template LIKE ?")
+			args = append(args, "%"+pattern+"%")
+		}
+		where = append(where, "("+strings.Join(matches, " OR ")+")")
+	default:
+		return nil, fmt.Errorf("store: unknown level %q", f.Level)
+	}
+	if len(where) > 0 {
+		query += " WHERE " + strings.Join(where, " AND ")
+	}
+	query += " ORDER BY last_seen DESC"
+	if f.Limit > 0 {
+		query += " LIMIT ?"
+		args = append(args, f.Limit)
+	}
+
+	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: query clusters: %w", err)
 	}
@@ -154,4 +214,84 @@ func (s *Store) Clusters() ([]Cluster, error) {
 		out = append(out, c)
 	}
 	return out, rows.Err()
+}
+
+// Source summarises one log source, so a caller can learn what is being
+// collected without pulling every cluster.
+type Source struct {
+	Name     string
+	Clusters int
+	Last     time.Time
+}
+
+// Sources returns every source that has produced a cluster, most recently
+// active first.
+func (s *Store) Sources() ([]Source, error) {
+	rows, err := s.db.Query(`
+		SELECT source, COUNT(*), MAX(last_seen)
+		FROM clusters GROUP BY source ORDER BY MAX(last_seen) DESC`)
+	if err != nil {
+		return nil, fmt.Errorf("store: query sources: %w", err)
+	}
+	defer rows.Close()
+
+	var out []Source
+	for rows.Next() {
+		var src Source
+		var last int64
+		if err := rows.Scan(&src.Name, &src.Clusters, &last); err != nil {
+			return nil, fmt.Errorf("store: scan source: %w", err)
+		}
+		src.Last = time.Unix(0, last)
+		out = append(out, src)
+	}
+	return out, rows.Err()
+}
+
+// Match is one record body that matched a search, with the cluster it belongs
+// to so the caller can drill into the rest of that cluster.
+type Match struct {
+	Source    string
+	ClusterID int
+	Body      string
+	At        time.Time
+}
+
+// Search returns records whose body contains query, newest first. This is an
+// unindexed scan, so callers should keep limit small.
+func (s *Store) Search(query string, since time.Time, limit int) ([]Match, error) {
+	sql := `
+		SELECT source, cluster_id, body, at FROM records
+		WHERE body LIKE ? ESCAPE '\'`
+	args := []any{"%" + escapeLike(query) + "%"}
+	if !since.IsZero() {
+		sql += " AND at >= ?"
+		args = append(args, since.UnixNano())
+	}
+	sql += " ORDER BY id DESC LIMIT ?"
+	args = append(args, limit)
+
+	rows, err := s.db.Query(sql, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: search records: %w", err)
+	}
+	defer rows.Close()
+
+	var out []Match
+	for rows.Next() {
+		var m Match
+		var at int64
+		if err := rows.Scan(&m.Source, &m.ClusterID, &m.Body, &at); err != nil {
+			return nil, fmt.Errorf("store: scan match: %w", err)
+		}
+		m.At = time.Unix(0, at)
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// escapeLike neutralises LIKE's wildcards so a user searching for "50%" gets
+// literal matches rather than everything.
+func escapeLike(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
 }

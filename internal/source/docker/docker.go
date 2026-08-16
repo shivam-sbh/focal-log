@@ -1,12 +1,3 @@
-// Package docker streams logs from local Docker containers over the Engine
-// API unix socket. Containers are discovered automatically and need no
-// configuration; the API is used rather than tailing container log files
-// because on macOS and Windows those files live inside a VM the host can't
-// see.
-//
-// The Engine API is spoken directly over the socket instead of via the
-// official client library, which pulls in ~50 modules for features (TLS,
-// remote hosts, the full API surface) a local-only tool never uses.
 package docker
 
 import (
